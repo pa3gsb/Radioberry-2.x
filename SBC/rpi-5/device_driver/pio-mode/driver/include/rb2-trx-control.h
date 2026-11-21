@@ -2,7 +2,6 @@
 #define __RB2_TRX_CONTROL_H__
 
 #define GPIO_FUNC_SPI 0  
-#define RPI_RX_CLK 6
 
 #define RPI_SPI_CE0   8
 #define RPI_SPI_CE1   7

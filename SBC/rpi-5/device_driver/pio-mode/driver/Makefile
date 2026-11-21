@@ -1,6 +1,5 @@
 KERNEL_HEADERS ?= /lib/modules/$(shell uname -r)/build
 
-KBUILD_EXTRA_SYMBOLS := /home/pi/git/rp1-driver/Module.symvers
 
 ccflags-y += -I$(PWD)/include
 

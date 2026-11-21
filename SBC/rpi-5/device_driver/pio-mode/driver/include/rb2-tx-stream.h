@@ -6,10 +6,18 @@ typedef unsigned int uint;
 #include <linux/pio_rp1.h> 
 
 
-int configure_tx_iq_sm(struct radioberry_client_ctx *ctx);
+struct radioberry_client_ctx;
+struct radioberry_stream;
+
+struct rb2_tx_pins {
+	unsigned int clock;
+	unsigned int ready;
+	unsigned int data;
+};
+
+int configure_tx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_tx_pins *pins);
 ssize_t rb2_tx_stream_write(struct radioberry_stream *tx, const uint8_t *data, size_t len);
 void radioberry_cleanup_tx_ctx(struct radioberry_client_ctx *ctx);
 
-void *rp1_pio_sm_buffer_virt(struct rp1_pio_client *client, unsigned sm, unsigned dir, int index);
 
 #endif

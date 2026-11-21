@@ -1,17 +1,17 @@
 #ifndef __RB2_LOAD_FPGA_H__
 #define __RB2_LOAD_FPGA_H__
 
-#include <linux/delay.h>
+struct device;
 
+struct rb2_fpga_pins {
+	unsigned int conf_done;
+	unsigned int nstatus;
+	unsigned int nconfig;
+	unsigned int data;
+	unsigned int dclk;
+};
 
-#define iPinCONF_DONE 		22	
-#define iPinNSTATUS 		26	
-
-#define oPinNCONFIG 		27	
-#define oPinDATA 			13	
-#define oPinDCLK 			24
-
-void loading_radioberry_gateware(struct device *dev);
+void loading_radioberry_gateware(struct device *dev, const struct rb2_fpga_pins *pins);
 
 #endif
 

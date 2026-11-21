@@ -21,5 +21,48 @@ Driver is responsible for:
 This driver uses the RP1-PIO driver.  
 
 
-I have done a small modification and posted a PR this is not yet accepted!
+The driver now uses the standard RP1-PIO kernel API (Radioberry version 5.55).
+It requires the RX caller-buffer copy fix from Raspberry Pi Linux commit
+bcca3ae088c51f39b8e1adcdbfbeedaa24d4e097 ("In-kernel API fixes").
+The official 6.18.60 kernel includes this fix; older 6.12 kernels may not.
+PR #6927 and a custom rp1-pio Module.symvers are no longer required.
+
+RX and TX each have one caller-owned transfer buffer. The standard driver
+manages the coherent DMA buffers; RX data is copied before the callback.
+Transfers are submitted from workers, never directly from a DMA callback.
+
+Build and test on the Raspberry Pi 5 (with the existing overlay/gateware setup):
+
+    uname -r
+    make clean
+    make
+
+The Radioberry overlay supplies the FPGA programming and RX/TX GPIOs.
+Install the newly built radioberry.dtbo in the boot overlays directory and
+reboot with the existing dtoverlay=radioberry setting before loading this
+module. The old overlay lacks the GPIO properties required by the driver.
+
+To change the wiring, edit the GPIO offsets in radioberry.dts. Use RP1 bank 0
+GPIOs (0 through 27) with flags 0. RX D0 through D3 must be consecutive in that
+order, since the PIO program reads them as one four-bit value. The listed
+GPIOs must be distinct and separate from the SPI0 GPIOs.
+
+Stop the SDR application/service before replacing the loaded module:
+
+    sudo rmmod radioberry             # only when already loaded
+    sudo modprobe rp1_pio
+    sudo insmod ./radioberry.ko
+    sudo chmod 666 /dev/radioberry     # if no existing udev permission rule
+    sudo dmesg | tail -n 60
+
+Use the headers for the running kernel. Ensure an old custom rp1-pio module
+is not still installed/loaded (check modinfo -n rp1_pio; reboot into the stock
+kernel/module if necessary). Loading a rebuilt radioberry.ko alone does not
+replace an already loaded rp1-pio module.
+
+Check the version 5.55 message, sustained RX at the rates/receiver counts you
+use, repeated TX on/off, and module unload/reload after stopping the SDR app.
+Watch for DMA errors, timeouts, sample discontinuities and kernel warnings.
+Radioberry 5.55 was tested successfully on a Raspberry Pi 5 running
+6.18.60+rpt-rpi-2712 with the standard rp1-pio driver.
 

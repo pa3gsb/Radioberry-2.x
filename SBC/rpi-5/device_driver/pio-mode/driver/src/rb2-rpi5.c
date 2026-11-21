@@ -7,6 +7,7 @@ GPIO support.
 */
 
 
+#include <linux/errno.h>
 #include "rb2-rpi5.h"
 
 volatile uint32_t *PERIBase = NULL;
@@ -25,7 +26,7 @@ int initialize_rpi(void) {
 		 
 	if((PERIBase = ioremap(PERI_BASE, MEM_SIZE)) == NULL){
 		printk(KERN_INFO "Failed mapping registers...\n");
-		ret = -1;
+		return -ENOMEM;
 	}
 	
 	GPIOBase = PERIBase + 0xD0000 / 4;

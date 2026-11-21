@@ -6,9 +6,17 @@ typedef unsigned int uint;
 
 
 struct radioberry_client_ctx;
-int configure_rx_iq_sm(struct radioberry_client_ctx *ctx);
+
+#define RB2_RX_DATA_PINS 4
+
+struct rb2_rx_pins {
+	unsigned int clock;
+	unsigned int ready;
+	unsigned int data[RB2_RX_DATA_PINS];
+};
+
+int configure_rx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_rx_pins *pins);
 void radioberry_cleanup_rx_ctx(struct radioberry_client_ctx *ctx);
 
-void *rp1_pio_sm_buffer_virt(struct rp1_pio_client *client, unsigned sm, unsigned dir, int index);
 
 #endif

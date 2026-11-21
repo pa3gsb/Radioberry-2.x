@@ -50,6 +50,23 @@
 			radioberry {
 				compatible = "sdr,radioberry";
 				pio = <&rp1_pio>;  
+
+				/* RP1 GPIO offsets, with non-inverted signal levels. */
+				conf-done-gpios = <&rp1_gpio 22 0>;
+				nstatus-gpios = <&rp1_gpio 26 0>;
+				nconfig-gpios = <&rp1_gpio 27 0>;
+				data0-gpios = <&rp1_gpio 13 0>;
+				dclk-gpios = <&rp1_gpio 24 0>;
+
+				rx-clock-gpios = <&rp1_gpio 6 0>;
+				rx-ready-gpios = <&rp1_gpio 25 0>;
+				/* D0 through D3, in consecutive GPIO order. */
+				rx-data-gpios = <&rp1_gpio 18 0>, <&rp1_gpio 19 0>,
+						<&rp1_gpio 20 0>, <&rp1_gpio 21 0>;
+				tx-clock-gpios = <&rp1_gpio 4 0>;
+				tx-ready-gpios = <&rp1_gpio 12 0>;
+				tx-data-gpios = <&rp1_gpio 5 0>;
+
 				status = "okay";
 			};
 		};

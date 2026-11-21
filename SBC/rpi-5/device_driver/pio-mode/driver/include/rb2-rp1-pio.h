@@ -3,7 +3,6 @@
 
 
 #include <linux/types.h>
-#include <linux/completion.h>
 #include <linux/workqueue.h>
 #include <linux/kfifo.h>
 #include <linux/spinlock.h>
@@ -24,8 +23,9 @@
 		
 		//DMA
 		size_t dma_size;
-		int active_buffer;
-		struct completion dma_done[2];
+		/* Caller buffer; rp1-pio owns the coherent DMA bounce buffers. */
+		u32 *xfer_buf;
+		bool stopping;
 		struct work_struct dma_restart;
 		atomic_t dma_running; 							// 0 = idle, 1 = busy
 		
