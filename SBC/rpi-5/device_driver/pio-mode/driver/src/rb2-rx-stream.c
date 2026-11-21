@@ -304,7 +304,7 @@ void rx_iq_data_dma_callback(void *param)
 		iq_buf[iq_count++] = (iq_words[i] >>  8) & 0xFF;   
 		iq_buf[iq_count++] = (iq_words[i] >>  0) & 0xFF; 
 
-        if (++rx->meta_expected >= 2 * rx->nrx) rx->meta_expected = 0;  
+        if (++rx->meta_expected >= 2 * READ_ONCE(rx->nrx)) rx->meta_expected = 0;
     }
 
 	unsigned long flags;

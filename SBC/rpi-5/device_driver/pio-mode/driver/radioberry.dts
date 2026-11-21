@@ -50,6 +50,7 @@
 			radioberry {
 				compatible = "sdr,radioberry";
 				pio = <&rp1_pio>;  
+				spi-control = <&spi_device_1>;
 
 				/* RP1 GPIO offsets, with non-inverted signal levels. */
 				conf-done-gpios = <&rp1_gpio 22 0>;

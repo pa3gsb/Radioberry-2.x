@@ -1,68 +1,32 @@
-Linux loadable kernel module for pi-5 and the radioberry hat.
+Radioberry driver for Raspberry Pi 5
 
+A loadable Linux platform driver for the Radioberry HAT on Raspberry Pi 5.
 
-For pi-5 the IO handling by the broadcom main processor is now transferred to the RP1 controller.
+Linux binds the driver to the Radioberry board described in the Device Tree.
+The driver waits for the SPI control and RP1-PIO devices to bind, then
+initializes the board and creates /dev/radioberry. If either device is
+unbound, the driver stops the streams and removes /dev/radioberry.
 
-RP1 talks via PCIE with the main processor.
+The Pi 5 uses the RP1 controller for GPIO and other I/O. RP1 connects to
+the main processor over PCIe. Its programmable I/O (PIO) state machines
+work with DMA to stream IQ samples efficiently.
 
-RP1 IO does supports PIO mode.
+Driver functions
 
-PIO mode together with DMA the work of getting the data from the radioberry is very efficient!
+- Loads the FPGA gateware.
+- Controls the radio over SPI.
+- Receives IQ samples using one PIO state machine, DMA, and six GPIO pins.
+- Transmits IQ samples using one PIO state machine, DMA, and three GPIO pins.
 
+This version uses the standard RP1-PIO driver with the RX DMA copy fix.
+Raspberry Pi Linux PR #6927 documents the patch used by earlier versions.
 
-Driver is responsible for:
-		- gateware loader 
-		- control the radio via SPI
-		- RX stream via PIO sm and DMA uses 6 IO pins.
-		- TX stream via PIO sm and DMA uses 3 IO pins.
+Build the kernel module and Device Tree overlay from this directory with
+the headers for the running kernel.
 
-
-
-This driver uses the RP1-PIO driver.  
-
-
-The driver now uses the standard RP1-PIO kernel API (Radioberry version 5.55).
-It requires the RX caller-buffer copy fix from Raspberry Pi Linux commit
-bcca3ae088c51f39b8e1adcdbfbeedaa24d4e097 ("In-kernel API fixes").
-The official 6.18.60 kernel includes this fix; older 6.12 kernels may not.
-PR #6927 and a custom rp1-pio Module.symvers are no longer required.
-
-RX and TX each have one caller-owned transfer buffer. The standard driver
-manages the coherent DMA buffers; RX data is copied before the callback.
-Transfers are submitted from workers, never directly from a DMA callback.
-
-Build and test on the Raspberry Pi 5 (with the existing overlay/gateware setup):
-
-    uname -r
-    make clean
     make
 
-The Radioberry overlay supplies the FPGA programming and RX/TX GPIOs.
-Install the newly built radioberry.dtbo in the boot overlays directory and
-reboot with the existing dtoverlay=radioberry setting before loading this
-module. The old overlay lacks the GPIO properties required by the driver.
+Build and apply the overlay, then load the kernel module.
 
-To change the wiring, edit the GPIO offsets in radioberry.dts. Use RP1 bank 0
-GPIOs (0 through 27) with flags 0. RX D0 through D3 must be consecutive in that
-order, since the PIO program reads them as one four-bit value. The listed
-GPIOs must be distinct and separate from the SPI0 GPIOs.
-
-Stop the SDR application/service before replacing the loaded module:
-
-    sudo rmmod radioberry             # only when already loaded
-    sudo modprobe rp1_pio
-    sudo insmod ./radioberry.ko
-    sudo chmod 666 /dev/radioberry     # if no existing udev permission rule
-    sudo dmesg | tail -n 60
-
-Use the headers for the running kernel. Ensure an old custom rp1-pio module
-is not still installed/loaded (check modinfo -n rp1_pio; reboot into the stock
-kernel/module if necessary). Loading a rebuilt radioberry.ko alone does not
-replace an already loaded rp1-pio module.
-
-Check the version 5.55 message, sustained RX at the rates/receiver counts you
-use, repeated TX on/off, and module unload/reload after stopping the SDR app.
-Watch for DMA errors, timeouts, sample discontinuities and kernel warnings.
-Radioberry 5.55 was tested successfully on a Raspberry Pi 5 running
-6.18.60+rpt-rpi-2712 with the standard rp1-pio driver.
+    dtc -@ -I dts -O dtb -o radioberry.dtbo radioberry.dts && sudo dtoverlay -d "$PWD" radioberry && sudo modprobe rp1_pio && sudo insmod ./radioberry.ko
 

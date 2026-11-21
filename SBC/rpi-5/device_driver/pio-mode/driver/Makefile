@@ -9,8 +9,6 @@ obj-m := radioberry.o
 radioberry-objs := rb2-rp1-pio.o src/rb2-rpi5.o src/rb2-load-fpga.o src/rb2-trx-control.o src/rb2-rx-stream.o src/rb2-tx-stream.o 
 
 
-
-
 all: radioberry dt	
 	 echo Build Device Tree Overlay and kernel module.
 

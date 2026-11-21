@@ -11,7 +11,7 @@ struct rb2_fpga_pins {
 	unsigned int dclk;
 };
 
-void loading_radioberry_gateware(struct device *dev, const struct rb2_fpga_pins *pins);
+int loading_radioberry_gateware(struct device *dev, const struct rb2_fpga_pins *pins);
 
 #endif
 

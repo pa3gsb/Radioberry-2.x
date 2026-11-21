@@ -26,12 +26,19 @@ For more information, please refer to <http://unlicense.org/>
 
 */
 	
-#include <linux/platform_device.h>  
-#include <linux/spi/spi.h>
+#include <linux/device/bus.h>
 #include <linux/kfifo.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
-								
+#include <linux/platform_device.h>
+#include <linux/rwsem.h>
+#include <linux/slab.h>
+#include <linux/spi/spi.h>
+#include <linux/uaccess.h>
+
 #include "rb2-rp1-pio.h"
 #include "rb2-rpi5.h"
 #include "rb2-load-fpga.h"
@@ -44,18 +51,9 @@ For more information, please refer to <http://unlicense.org/>
 #define VERSION "5.55"
 #define VERSION_INT 555
 
-static DEFINE_MUTEX(radioberry_mutex); 
-
-#define DEVICE_NAME "radioberry"   
-#define DRIVER_NAME "radioberry"
-#define CLASS_NAME  "radioberry"        
-
-static int majorNumber;                  	
-static struct class*  radioberryCharClass  = NULL; 
-static struct device* radioberryCharDevice = NULL; 
-
-static struct radioberry_client_ctx *gctx;
-static bool gctx_ready;
+#define DEVICE_NAME "radioberry"
+#define RB2_SPI_COMPATIBLE "radioberry_ctrl_spi"
+#define RB2_COMMAND_BYTES 6
 
 struct rb2_board_pins {
     struct rb2_fpga_pins fpga;
@@ -63,311 +61,306 @@ struct rb2_board_pins {
     struct rb2_tx_pins tx;
 };
 
-static struct rb2_board_pins board_pins __initdata;
+struct rb2_device {
+    struct radioberry_client_ctx streams;
+    struct spi_device *spi;
+    u8 *command_tx;
+    u8 *command_rx;
+    struct miscdevice miscdev;
+    struct kref ref;
+    struct rw_semaphore io_lock;
+    struct mutex command_lock;
+    atomic_t opened;
+    bool disconnected;
+};
 
-static int __init rb2_rp1_pio_init(const struct rb2_board_pins *pins)
+/* The GPIO MMIO helpers address one RP1 and one connected HAT. */
+static atomic_t rb2_board_claimed = ATOMIC_INIT(0);
+
+static void rb2_free(struct kref *ref)
+{
+    struct rb2_device *rb = container_of(ref, struct rb2_device, ref);
+
+    kvfree(rb);
+}
+
+static int rb2_rp1_pio_init(struct radioberry_client_ctx *ctx,
+                            const struct rb2_board_pins *pins)
 {
     int ret;
 
-    if (gctx_ready) return 0;
+    ret = configure_rx_iq_sm(ctx, &pins->rx);
+    if (ret)
+        return ret;
 
-    gctx = kzalloc(sizeof(*gctx), GFP_KERNEL);
-    if (!gctx) return -ENOMEM;
-
-    ret = configure_rx_iq_sm(gctx, &pins->rx);
-    if (ret) goto err_free;
-
-    ret = configure_tx_iq_sm(gctx, &pins->tx);
-    if (ret) goto err_rx;
-
-    gctx_ready = true;
-	
-    pr_info("radioberry: RX SM %d and TX SM %d initialised.\n", gctx->rx.sm, gctx->tx.sm);
-    return 0;
-
-err_rx:
-    radioberry_cleanup_rx_ctx(gctx);
-err_free:
-    kfree(gctx);
-    gctx = NULL;
+    ret = configure_tx_iq_sm(ctx, &pins->tx);
+    if (ret)
+        radioberry_cleanup_rx_ctx(ctx);
     return ret;
 }
 
-static void rb2_rp1_pio_deinit(void)
-{
-    if (!gctx) return;
-
-    gctx_ready = false;
-	
-    radioberry_cleanup_rx_ctx(gctx);
-    radioberry_cleanup_tx_ctx(gctx);
-
-    kfree(gctx);
-    gctx = NULL;
-    gctx_ready = false;
-}
-
-
 static int spi_ctrl_probe(struct spi_device *spi)
 {
-	printk(KERN_INFO "inside %s function \n", __FUNCTION__);
-
-	spi_ctrl_dev = spi;
-	  
     int ret = spi_setup(spi);
-    if (ret) {
-        pr_err("Failed to set up SPI communication\n");
-        return ret;
-    }
+
+    if (ret)
+        return dev_err_probe(&spi->dev, ret, "cannot set up SPI control\n");
     return 0;
 }
 
-// Declare the SPI driver structure
+static const struct of_device_id rb2_spi_of_match[] = {
+    { .compatible = RB2_SPI_COMPATIBLE },
+    { }
+};
+MODULE_DEVICE_TABLE(of, rb2_spi_of_match);
+
+static const struct spi_device_id rb2_spi_ids[] = {
+    { RB2_SPI_COMPATIBLE, 0 },
+    { }
+};
+MODULE_DEVICE_TABLE(spi, rb2_spi_ids);
+
 static struct spi_driver radioberry_spi_ctrl_driver = {
     .driver = {
-        .name = "radioberry_ctrl_spi",  
-        .owner = THIS_MODULE,
+        .name = RB2_SPI_COMPATIBLE,
+        .of_match_table = rb2_spi_of_match,
     },
+    .id_table = rb2_spi_ids,
     .probe = spi_ctrl_probe,
 };
 
+static bool rb2_lock_io(struct rb2_device *rb)
+{
+    down_read(&rb->io_lock);
+    if (READ_ONCE(rb->disconnected)) {
+        up_read(&rb->io_lock);
+        return false;
+    }
+    return true;
+}
+
+/* Called with fifo_lock held. Each FIFO word begins with its metadata byte. */
 static void radioberry_align_fifo_on_meta0(struct radioberry_stream *rx)
 {
-    uint8_t tmp[4];
+    u8 word[4];
+
+    while (kfifo_out_peek(&rx->dma_fifo, word, sizeof(word)) == sizeof(word)) {
+        if ((word[0] & 0x0f) == 0)
+            break;
+        kfifo_skip_count(&rx->dma_fifo, sizeof(word));
+    }
+}
+
+static ssize_t radioberry_read(struct file *file, char __user *buf,
+                               size_t count, loff_t *ppos)
+{
+    struct rb2_device *rb = file->private_data;
+    struct radioberry_stream *rx = &rb->streams.rx;
+    u8 read_buf[1024];
+    unsigned int nrx, samples, copied;
     unsigned long flags;
-
-    for (;;) {
-        spin_lock_irqsave(&rx->fifo_lock, flags);
-        if (kfifo_len(&rx->dma_fifo) < 4) {
-            spin_unlock_irqrestore(&rx->fifo_lock, flags);
-            return;
-        }
-
-        kfifo_out_peek(&rx->dma_fifo, tmp, 4);
-        spin_unlock_irqrestore(&rx->fifo_lock, flags);
-
-        if ((tmp[0] & 0x0f) == 0) return;
-
-        spin_lock_irqsave(&rx->fifo_lock, flags);
-        kfifo_out(&rx->dma_fifo, tmp, 4);
-        spin_unlock_irqrestore(&rx->fifo_lock, flags);
-		pr_info("radioberry_read: not aligned word removed\n");
-    }
-}
-
-ssize_t radioberry_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
-{
-    struct radioberry_client_ctx *ctx = file->private_data;
-	struct radioberry_stream *rx = &ctx->rx;
-    
-	unsigned int copied;
-	uint8_t read_buf[1024]; 
-	
-	int nr_samples = (504 / (6 * rx->nrx + 2)) * rx->nrx;
-	count = nr_samples * 8;
-	long timeout_jiffies = msecs_to_jiffies(1000); 
-
-	if (wait_event_interruptible_timeout(ctx->rx.queue,
-										 kfifo_len(&ctx->rx.dma_fifo) >= count,
-										 timeout_jiffies) == 0) {
-		pr_warn("radioberry_read: timeout waiting for data\n");
-		return -EAGAIN; 
-	}
-	
-	radioberry_align_fifo_on_meta0(rx);
-	
-	unsigned long flags;
-	spin_lock_irqsave(&ctx->rx.fifo_lock, flags);
-		copied = kfifo_out(&ctx->rx.dma_fifo, read_buf, count);
-	spin_unlock_irqrestore(&ctx->rx.fifo_lock, flags);
-	
-	const size_t in_sample_size  = 4;  
-    const size_t out_sample_size = 3;  
-    size_t num_samples = copied / in_sample_size;
-
-    if (copied % in_sample_size != 0) {
-        pr_warn("radioberry_read: copied=%u not multiple of %zu, dropping tail\n",
-                copied, in_sample_size);
-        num_samples = copied / in_sample_size;  
-    }
-
-    for (size_t i = 0; i < num_samples; i++) {
-        size_t in_off  = i * in_sample_size;
-        size_t out_off = i * out_sample_size;
-
-        read_buf[out_off + 0] = read_buf[in_off + 1];
-        read_buf[out_off + 1] = read_buf[in_off + 2];
-        read_buf[out_off + 2] = read_buf[in_off + 3];
-    }
-    copied = num_samples * out_sample_size;
-
-    if (copied == 0) {
-        pr_err("radioberry_read: no data copied from fifo despite readiness (requested=%zu, available=%u)\n",
-               count, kfifo_len(&ctx->rx.dma_fifo));
-        return -EIO;
-    }	
-
-	if (copy_to_user((char *)buf, &read_buf, copied)) return -EFAULT;
-
-    return copied;
-}
-
-ssize_t radioberry_write(struct file *file, const char __user *buf, size_t len, loff_t *ppos)
-{
-    struct radioberry_client_ctx *ctx = file->private_data;
-    struct radioberry_stream *tx = &ctx->tx;
-    uint8_t *tx_stream;
     long ready;
-    ssize_t written;
+    ssize_t ret;
+
+    if (!count)
+        return 0;
+    if (!rb2_lock_io(rb))
+        return -ENODEV;
+
+    nrx = READ_ONCE(rx->nrx);
+    samples = (504 / (6 * nrx + 2)) * nrx;
+    /* The existing SDR firmware passes the frame length in IQ samples.
+     * That caller provides space for six bytes per sample despite count.
+     * Byte-count callers can request the full frame size instead.
+     */
+    if (count != samples && count < samples * 6) {
+        ret = -EMSGSIZE;
+        goto unlock;
+    }
+
+    ready = wait_event_interruptible_timeout(rx->queue,
+                READ_ONCE(rb->disconnected) || kfifo_len(&rx->dma_fifo) >= samples * 8,
+                msecs_to_jiffies(1000));
+    if (READ_ONCE(rb->disconnected)) {
+        ret = -ENODEV;
+        goto unlock;
+    }
+    if (ready <= 0) {
+        ret = ready < 0 ? ready : -EAGAIN;
+        goto unlock;
+    }
+
+    spin_lock_irqsave(&rx->fifo_lock, flags);
+    radioberry_align_fifo_on_meta0(rx);
+    copied = kfifo_out(&rx->dma_fifo, read_buf, samples * 8);
+    spin_unlock_irqrestore(&rx->fifo_lock, flags);
+    up_read(&rb->io_lock);
+
+    /* Strip the metadata byte from each four-byte FIFO word. */
+    for (unsigned int i = 0; i < copied / 4; i++) {
+        read_buf[i * 3] = read_buf[i * 4 + 1];
+        read_buf[i * 3 + 1] = read_buf[i * 4 + 2];
+        read_buf[i * 3 + 2] = read_buf[i * 4 + 3];
+    }
+    copied = (copied / 4) * 3;
+    if (!copied)
+        return -EIO;
+    if (copy_to_user(buf, read_buf, copied))
+        return -EFAULT;
+    return copied;
+
+unlock:
+    up_read(&rb->io_lock);
+    return ret;
+}
+
+static ssize_t radioberry_write(struct file *file, const char __user *buf,
+                                size_t len, loff_t *ppos)
+{
+    struct rb2_device *rb = file->private_data;
+    struct radioberry_stream *tx = &rb->streams.tx;
+    u8 *tx_stream;
+    long ready;
+    ssize_t ret = -ENODEV;
 
     if (!len)
         return 0;
+    if (READ_ONCE(rb->disconnected))
+        return -ENODEV;
     if (len > FIFO_SIZE)
         return -EMSGSIZE;
     tx_stream = memdup_user(buf, len);
     if (IS_ERR(tx_stream))
         return PTR_ERR(tx_stream);
 
-    ready = wait_event_interruptible_timeout(tx->queue,
-                    kfifo_avail(&tx->dma_fifo) >= len, msecs_to_jiffies(1000));
-    if (ready <= 0) {
-        kfree(tx_stream);
-        return ready < 0 ? ready : -EAGAIN;
+    if (rb2_lock_io(rb)) {
+        ready = wait_event_interruptible_timeout(tx->queue,
+                    READ_ONCE(rb->disconnected) || kfifo_avail(&tx->dma_fifo) >= len,
+                    msecs_to_jiffies(1000));
+        if (!READ_ONCE(rb->disconnected)) {
+            if (ready > 0)
+                ret = rb2_tx_stream_write(tx, tx_stream, len);
+            else
+                ret = ready < 0 ? ready : -EAGAIN;
+        }
+        up_read(&rb->io_lock);
     }
-
-    written = rb2_tx_stream_write(tx, tx_stream, len);
     kfree(tx_stream);
-    return written;
+    return ret;
 }
 
-static int radioberry_open(struct inode *inode, struct file *filep)
+static int radioberry_open(struct inode *inode, struct file *file)
 {
-    printk(KERN_INFO "inside %s function \n", __FUNCTION__);
-
-    if (!mutex_trylock(&radioberry_mutex)) {
-        printk(KERN_ALERT "Radioberry Char: Device in use by another process");
-        return -EBUSY;
-    }
-    if (!gctx_ready) {
-        mutex_unlock(&radioberry_mutex);
-        return -ENODEV;
-    }
-
+    struct rb2_device *rb = container_of(file->private_data, struct rb2_device, miscdev);
     unsigned long flags;
-    spin_lock_irqsave(&gctx->rx.fifo_lock, flags);
-    kfifo_reset(&gctx->rx.dma_fifo);
-    spin_unlock_irqrestore(&gctx->rx.fifo_lock, flags);
-	spin_lock_irqsave(&gctx->tx.fifo_lock, flags);
-    kfifo_reset(&gctx->tx.dma_fifo);
-    spin_unlock_irqrestore(&gctx->tx.fifo_lock, flags);
 
-    filep->private_data = gctx;
+    if (READ_ONCE(rb->disconnected))
+        return -ENODEV;
+    if (atomic_cmpxchg(&rb->opened, 0, 1))
+        return -EBUSY;
 
-    pr_info("radioberry: streaming enabled (RX SM %d, TX SM %d)\n", gctx->rx.sm, gctx->tx.sm);
+    /* misc_deregister() is serialized with this callback, so the probe
+     * reference is still held here.
+     */
+    kref_get(&rb->ref);
+    spin_lock_irqsave(&rb->streams.rx.fifo_lock, flags);
+    kfifo_reset(&rb->streams.rx.dma_fifo);
+    spin_unlock_irqrestore(&rb->streams.rx.fifo_lock, flags);
+    spin_lock_irqsave(&rb->streams.tx.fifo_lock, flags);
+    kfifo_reset(&rb->streams.tx.dma_fifo);
+    spin_unlock_irqrestore(&rb->streams.tx.fifo_lock, flags);
+
+    file->private_data = rb;
     return 0;
 }
 
-static int radioberry_release(struct inode *inode, struct file *filep)
+static int radioberry_release(struct inode *inode, struct file *file)
 {
-    printk(KERN_INFO "inside %s function \n", __FUNCTION__);
+    struct rb2_device *rb = file->private_data;
 
-    struct radioberry_client_ctx *ctx = filep->private_data;
-
-    if (ctx) {
-        filep->private_data = NULL;
-    }
-
-    mutex_unlock(&radioberry_mutex);
+    atomic_set(&rb->opened, 0);
+    kref_put(&rb->ref, rb2_free);
     return 0;
 }
 
-static long radioberry_ioctl(struct file *fp, unsigned int cmd, unsigned long arg){
-	
-	//printk(KERN_INFO "inside %s function \n", __FUNCTION__);
-	struct radioberry_client_ctx *ctx = fp->private_data;
-    struct radioberry_stream *rx = &ctx->rx;	
+static long radioberry_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    struct rb2_device *rb = file->private_data;
+    struct rb_info_arg_t request, reply = { 0 };
+    void __user *user_arg = (void __user *)arg;
+    u8 *tx, *rx;
+    int ret;
 
-	unsigned char data[6];
-	int lnrx = rx->nrx;
-	
-	int rc;
-	struct rb_info_arg_t *rb_info= kmalloc(sizeof(struct rb_info_arg_t), GFP_KERNEL );
+    if (cmd != RADIOBERRY_IOC_COMMAND)
+        return -ENOTTY;
+    if (READ_ONCE(rb->disconnected))
+        return -ENODEV;
+    if (copy_from_user(&request, user_arg, sizeof(request)))
+        return -EFAULT;
+    if (!rb2_lock_io(rb))
+        return -ENODEV;
 
-	struct rb_info_arg_t rb_info_ret;
+    mutex_lock(&rb->command_lock);
+    tx = rb->command_tx;
+    rx = rb->command_rx;
+    tx[0] = request.rb_command;
+    tx[1] = request.command;
+    tx[2] = request.command_data >> 24;
+    tx[3] = request.command_data >> 16;
+    tx[4] = request.command_data >> 8;
+    tx[5] = request.command_data;
 
-	switch(cmd){
-		case RADIOBERRY_IOC_COMMAND:
-			
-			rc = copy_from_user(rb_info, (void *)arg, sizeof(struct rb_info_arg_t));
-			
-			data[0] = ( rb_info->rb_command           & 0xFF); //MSB  
-			data[1] = ( rb_info->command              & 0xFF);
-			data[2] = ((rb_info->command_data >> 24)  & 0xFF);
-			data[3] = ((rb_info->command_data >> 16)  & 0xFF);
-			data[4] = ((rb_info->command_data >>  8)  & 0xFF);
-			data[5] = ( rb_info->command_data         & 0xFF);
-			
-			//printk(KERN_INFO "Command kernel %2X - %2X - %2X - %2X - %2X - %2X \n", data[0], data[1], data[2], data[3], data[4], data[5]);
-			if ((data[1] & 0xFE)  == 0x00) lnrx = ((data[5] & 0x38) >> 3) + 1;
-	
-			rb2_trx_control(data, data, 6); //spi channel 0 // tell the gateware the command.
+    ret = rb2_trx_control(rb->spi, tx, rx, RB2_COMMAND_BYTES);
+    if (!ret) {
+        if ((tx[1] & 0xfe) == 0)
+            WRITE_ONCE(rb->streams.rx.nrx, ((tx[5] & 0x38) >> 3) + 1);
+        reply.rb_command = rx[0];
+        reply.major = rx[4];
+        reply.minor = rx[5];
+        reply.fpga = rx[3] & 0x03;
+        reply.nr = (rx[3] & 0x3c) >> 2;
+        reply.nt = (rx[3] & 0xc0) >> 6;
+        reply.version = VERSION_INT;
+    }
+    mutex_unlock(&rb->command_lock);
+    up_read(&rb->io_lock);
 
-			rx->nrx = lnrx;
-			
-			//printk(KERN_INFO "SDR info       %2X - %2X - %2X - %2X - %2X - %2X \n", data[0], data[1], data[2], data[3], data[4], data[5]);
-			
-			// give feedback to firmware.
-			rb_info_ret.rb_command = data[0]; // return the radioberry status information.
-			rb_info_ret.major = data[4];
-			rb_info_ret.minor = data[5];
-			
-			rb_info_ret.fpga = data[3] & 0x03; 
-			rb_info_ret.nr   = ((data[3] & 0x3C) >> 2);
-			rb_info_ret.nt 	 = ((data[3] & 0xC0) >> 6);
-			rb_info_ret.version = VERSION_INT; 
-			
-			if (copy_to_user((struct rb_info_arg_t *)arg, &rb_info_ret, sizeof(struct rb_info_arg_t))) return -EACCES;
-	
-			break;
-		default:
-			kfree(rb_info);
-			return -ENOTTY;
-	}
-	kfree(rb_info);
-	return 0;
+    if (ret)
+        return ret;
+    if (copy_to_user(user_arg, &reply, sizeof(reply)))
+        return -EFAULT;
+    return 0;
 }
 
-static struct file_operations radioberry_fops = {
-	.owner 			= THIS_MODULE,
-    .open 			= radioberry_open,
-    .release 		= radioberry_release,
-    .write 			= radioberry_write,
-    .read 			= radioberry_read,
-	.unlocked_ioctl = radioberry_ioctl
+static const struct file_operations radioberry_fops = {
+    .owner = THIS_MODULE,
+    .open = radioberry_open,
+    .release = radioberry_release,
+    .write = radioberry_write,
+    .read = radioberry_read,
+    .unlocked_ioctl = radioberry_ioctl,
 };
 
-static int __init radioberry_probe(struct platform_device *pdev)
+static int rb2_read_board_pins(struct device *dev, struct rb2_board_pins *pins)
 {
-    struct device *dev = &pdev->dev;
     struct device_node *np = dev->of_node;
     struct device_node *pio, *rp1, *gpio;
-    struct rb2_board_pins pins;
     const struct {
         const char *property;
         unsigned int *pins;
         unsigned int count;
     } groups[] = {
-        { "conf-done-gpios", &pins.fpga.conf_done, 1 },
-        { "nstatus-gpios", &pins.fpga.nstatus, 1 },
-        { "nconfig-gpios", &pins.fpga.nconfig, 1 },
-        { "data0-gpios", &pins.fpga.data, 1 },
-        { "dclk-gpios", &pins.fpga.dclk, 1 },
-        { "rx-clock-gpios", &pins.rx.clock, 1 },
-        { "rx-ready-gpios", &pins.rx.ready, 1 },
-        { "rx-data-gpios", pins.rx.data, ARRAY_SIZE(pins.rx.data) },
-        { "tx-clock-gpios", &pins.tx.clock, 1 },
-        { "tx-ready-gpios", &pins.tx.ready, 1 },
-        { "tx-data-gpios", &pins.tx.data, 1 },
+        { "conf-done-gpios", &pins->fpga.conf_done, 1 },
+        { "nstatus-gpios", &pins->fpga.nstatus, 1 },
+        { "nconfig-gpios", &pins->fpga.nconfig, 1 },
+        { "data0-gpios", &pins->fpga.data, 1 },
+        { "dclk-gpios", &pins->fpga.dclk, 1 },
+        { "rx-clock-gpios", &pins->rx.clock, 1 },
+        { "rx-ready-gpios", &pins->rx.ready, 1 },
+        { "rx-data-gpios", pins->rx.data, ARRAY_SIZE(pins->rx.data) },
+        { "tx-clock-gpios", &pins->tx.clock, 1 },
+        { "tx-ready-gpios", &pins->tx.ready, 1 },
+        { "tx-data-gpios", &pins->tx.data, 1 },
     };
     /* These GPIOs are already used by SPI0. */
     u32 used = BIT(RPI_SPI_CE0) | BIT(RPI_SPI_CE1) | BIT(RPI_SPI_SCLK) |
@@ -423,106 +416,202 @@ static int __init radioberry_probe(struct platform_device *pdev)
         }
     }
 
-    for (size_t i = 1; i < ARRAY_SIZE(pins.rx.data); i++) {
-        if (pins.rx.data[i] != pins.rx.data[0] + i) {
+    for (size_t i = 1; i < ARRAY_SIZE(pins->rx.data); i++) {
+        if (pins->rx.data[i] != pins->rx.data[0] + i) {
             dev_err(dev, "rx-data-gpios must list D0 through D3 on consecutive GPIOs\n");
             goto out;
         }
     }
 
-    board_pins = pins;
     ret = 0;
 out:
     of_node_put(gpio);
     return ret;
 }
 
-static const struct of_device_id of_radioberry_match[] = {
-		{.compatible = "sdr,radioberry" },
-		{/*end of list */},
-};
-
-MODULE_DEVICE_TABLE(of, of_radioberry_match);
-
-static struct platform_driver radioberry_driver = {
-		.driver = {
-				.name = DRIVER_NAME,
-				.owner = THIS_MODULE,
-				.of_match_table = of_match_ptr(of_radioberry_match),
-		},
-};
-
-static int __init radioberry_init(void)
+/* The phandles identify the suppliers. Managed links keep them bound while
+ * this device uses them and allow probing again after a supplier rebinds.
+ */
+static struct device *rb2_get_supplier(struct device *dev, const char *property,
+                                       const char *compatible, const struct bus_type *bus)
 {
+    struct device_node *np;
+    struct device *supplier;
+    struct device_link *link;
+    int ret = -EPROBE_DEFER;
+
+    np = of_parse_phandle(dev->of_node, property, 0);
+    if (!np)
+        return ERR_PTR(dev_err_probe(dev, -EINVAL, "missing '%s' phandle\n", property));
+    if (!of_device_is_compatible(np, compatible) || !of_device_is_available(np)) {
+        of_node_put(np);
+        return ERR_PTR(dev_err_probe(dev, -EINVAL, "invalid '%s' target\n", property));
+    }
+    supplier = bus_find_device_by_of_node(bus, np);
+    of_node_put(np);
+    if (!supplier)
+        return ERR_PTR(dev_err_probe(dev, -EPROBE_DEFER, "'%s' device is not registered\n",
+                                     property));
+
+    link = device_link_add(dev, supplier, DL_FLAG_AUTOPROBE_CONSUMER);
+    if (!link)
+        ret = -EINVAL;
+    else if (READ_ONCE(link->status) == DL_STATE_CONSUMER_PROBE &&
+             READ_ONCE(supplier->links.status) == DL_DEV_DRIVER_BOUND)
+        return supplier;
+
+    put_device(supplier);
+    return ERR_PTR(dev_err_probe(dev, ret, "'%s' supplier is not ready\n", property));
+}
+
+static void rb2_stop_streams(struct rb2_device *rb)
+{
+    radioberry_cleanup_rx_ctx(&rb->streams);
+    radioberry_cleanup_tx_ctx(&rb->streams);
+}
+
+static int radioberry_probe(struct platform_device *pdev)
+{
+    struct device *dev = &pdev->dev;
+    struct rb2_board_pins pins;
+    struct device *spi_dev, *pio_dev;
+    struct rb2_device *rb;
     int ret;
 
-    pr_info("radioberry: loading version %s (standard RP1-PIO API)\n", VERSION);
-    ret = spi_register_driver(&radioberry_spi_ctrl_driver);
+    ret = rb2_read_board_pins(dev, &pins);
     if (ret)
         return ret;
 
-    ret = platform_driver_probe(&radioberry_driver, radioberry_probe);
-    if (ret) {
-        pr_err("radioberry: no valid GPIO configuration; check the radioberry overlay\n");
+    spi_dev = rb2_get_supplier(dev, "spi-control", RB2_SPI_COMPATIBLE, &spi_bus_type);
+    if (IS_ERR(spi_dev))
+        return PTR_ERR(spi_dev);
+    if (READ_ONCE(spi_dev->driver) != &radioberry_spi_ctrl_driver.driver) {
+        ret = dev_err_probe(dev, -EBUSY, "SPI control is bound to a different driver\n");
         goto err_spi;
     }
 
-    majorNumber = register_chrdev(0, DEVICE_NAME, &radioberry_fops);
-    if (majorNumber < 0) {
-        ret = majorNumber;
-        goto err_platform;
+    pio_dev = rb2_get_supplier(dev, "pio", "raspberrypi,rp1-pio", &platform_bus_type);
+    if (IS_ERR(pio_dev)) {
+        ret = PTR_ERR(pio_dev);
+        goto err_spi;
+    }
+    /* The device link protects the PIO provider after this lookup. */
+    put_device(pio_dev);
+
+    if (atomic_cmpxchg(&rb2_board_claimed, 0, 1)) {
+        ret = -EBUSY;
+        goto err_spi;
     }
 
-    radioberryCharClass = class_create(CLASS_NAME);
-    if (IS_ERR(radioberryCharClass)) {
-        ret = PTR_ERR(radioberryCharClass);
-        goto err_chrdev;
+    rb = kvzalloc(sizeof(*rb), GFP_KERNEL);
+    if (!rb) {
+        ret = -ENOMEM;
+        goto err_claim;
     }
-
-    radioberryCharDevice = device_create(radioberryCharClass, NULL,
-                                        MKDEV(majorNumber, 0), NULL, DEVICE_NAME);
-    if (IS_ERR(radioberryCharDevice)) {
-        ret = PTR_ERR(radioberryCharDevice);
-        goto err_class;
+    kref_init(&rb->ref);
+    init_rwsem(&rb->io_lock);
+    mutex_init(&rb->command_lock);
+    atomic_set(&rb->opened, 0);
+    rb->spi = to_spi_device(spi_dev);
+    /* Separate DMA-safe buffers for each direction of the SPI transfer. */
+    rb->command_tx = devm_kmalloc(dev, RB2_COMMAND_BYTES, GFP_KERNEL);
+    rb->command_rx = devm_kmalloc(dev, RB2_COMMAND_BYTES, GFP_KERNEL);
+    if (!rb->command_tx || !rb->command_rx) {
+        ret = -ENOMEM;
+        goto err_free;
     }
 
     ret = initialize_rpi();
     if (ret)
-        goto err_device;
-    loading_radioberry_gateware(radioberryCharDevice, &board_pins.fpga);
-    rb2_trx_initialize();
+        goto err_free;
+    ret = loading_radioberry_gateware(dev, &pins.fpga);
+    if (ret)
+        goto err_gpio;
+    ret = rb2_trx_initialize();
+    if (ret)
+        goto err_gpio;
 
-    ret = rb2_rp1_pio_init(&board_pins);
-    if (!ret)
-        return 0;
+    ret = rb2_rp1_pio_init(&rb->streams, &pins);
+    if (ret)
+        goto err_gpio;
 
-    pr_err("radioberry: failed to initialise PIO streams: %d\n", ret);
+    rb->miscdev.minor = MISC_DYNAMIC_MINOR;
+    rb->miscdev.name = DEVICE_NAME;
+    rb->miscdev.fops = &radioberry_fops;
+    rb->miscdev.parent = dev;
+    ret = misc_register(&rb->miscdev);
+    if (ret)
+        goto err_streams;
+
+    platform_set_drvdata(pdev, rb);
+    dev_info(dev, "Radioberry %s ready, SPI %s, RX SM %d, TX SM %d\n",
+             VERSION, dev_name(spi_dev), rb->streams.rx.sm, rb->streams.tx.sm);
+    return 0;
+
+err_streams:
+    rb2_stop_streams(rb);
+err_gpio:
     deinitialize_rpi();
-err_device:
-    device_destroy(radioberryCharClass, MKDEV(majorNumber, 0));
-err_class:
-    class_destroy(radioberryCharClass);
-err_chrdev:
-    unregister_chrdev(majorNumber, DEVICE_NAME);
-err_platform:
-    platform_driver_unregister(&radioberry_driver);
+err_free:
+    kref_put(&rb->ref, rb2_free);
+err_claim:
+    atomic_set(&rb2_board_claimed, 0);
 err_spi:
-    spi_unregister_driver(&radioberry_spi_ctrl_driver);
+    put_device(spi_dev);
+    return dev_err_probe(dev, ret, "cannot start Radioberry\n");
+}
+
+static void radioberry_remove(struct platform_device *pdev)
+{
+    struct rb2_device *rb = platform_get_drvdata(pdev);
+
+    WRITE_ONCE(rb->disconnected, true);
+    misc_deregister(&rb->miscdev);
+    wake_up_interruptible(&rb->streams.rx.queue);
+    wake_up_interruptible(&rb->streams.tx.queue);
+
+    /* Wake blocking I/O before waiting for it to leave the hardware. */
+    down_write(&rb->io_lock);
+    rb2_stop_streams(rb);
+    deinitialize_rpi();
+    spi_dev_put(rb->spi);
+    up_write(&rb->io_lock);
+
+    atomic_set(&rb2_board_claimed, 0);
+    kref_put(&rb->ref, rb2_free);
+}
+
+static const struct of_device_id of_radioberry_match[] = {
+    { .compatible = "sdr,radioberry" },
+    { }
+};
+MODULE_DEVICE_TABLE(of, of_radioberry_match);
+
+static struct platform_driver radioberry_driver = {
+    .driver = {
+        .name = DEVICE_NAME,
+        .of_match_table = of_radioberry_match,
+    },
+    .probe = radioberry_probe,
+    .remove = radioberry_remove,
+};
+
+static int __init radioberry_init(void)
+{
+    int ret = spi_register_driver(&radioberry_spi_ctrl_driver);
+
+    if (ret)
+        return ret;
+    ret = platform_driver_register(&radioberry_driver);
+    if (ret)
+        spi_unregister_driver(&radioberry_spi_ctrl_driver);
     return ret;
 }
 
 static void __exit radioberry_exit(void)
 {
-    /* Finish all work and DMA callbacks before releasing their resources. */
-    rb2_rp1_pio_deinit();
-    device_destroy(radioberryCharClass, MKDEV(majorNumber, 0));
-    class_destroy(radioberryCharClass);
-    unregister_chrdev(majorNumber, DEVICE_NAME);
     platform_driver_unregister(&radioberry_driver);
     spi_unregister_driver(&radioberry_spi_ctrl_driver);
-    deinitialize_rpi();
-    mutex_destroy(&radioberry_mutex);
-    pr_info("radioberry: Module removed!\n");
 }
 
 module_init(radioberry_init);

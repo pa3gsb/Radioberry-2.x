@@ -6,7 +6,8 @@
 
 
 #include <linux/delay.h>
-#include <linux/slab.h>
+#include <linux/device.h>
+#include <linux/errno.h>
 #include <linux/firmware.h>
 
 #include "rb2-load-fpga.h"
@@ -48,7 +49,7 @@ static int prepare_gateware_loading(const struct rb2_fpga_pins *pins) {
 		msleep(1000);
 		if (count >= 2) {
 			printk(KERN_INFO "Error: prepareLoading failed\n");
-			return -1;
+			return -ETIMEDOUT;
 		}
 	}
 	
@@ -72,11 +73,11 @@ static int activate_gateware(const struct rb2_fpga_pins *pins) {
 		
 	/* Check if loading succeeded*/
 	if (read_pin(pins->nstatus) == 0) {
-		printk(KERN_INFO "Error: programming failed; nstatus is low\n");
-		return 0;
+		printk(KERN_ERR "Error: programming failed; nstatus is low\n");
+		return -EIO;
 	} else if (read_pin(pins->conf_done) == 0) {
-			printk(KERN_INFO "Error: programming failed; conf done is low\n");
-			return 0;
+			printk(KERN_ERR "Error: programming failed; conf done is low\n");
+			return -EIO;
 	}
 		
 	/* Initialize device */
@@ -90,38 +91,30 @@ static int activate_gateware(const struct rb2_fpga_pins *pins) {
 	return 0;
 }
 
-static void firmware_load(const struct rb2_fpga_pins *pins, const u8 *firmware, int size) {
-	printk(KERN_INFO "inside %s function \n", __FUNCTION__);
-	
-	u8 *buf = kmalloc(size + 1, GFP_KERNEL);
-	memcpy(buf, firmware, size);
-	buf[size] = '\0';
+int loading_radioberry_gateware(struct device *dev, const struct rb2_fpga_pins *pins)
+{
+    const struct firmware *fw;
+    int ret;
 
-	printk(KERN_INFO "Radioberry gateware file size: %d\n", size);
+    ret = request_firmware(&fw, "radioberry.rbf", dev);
+    if (ret == -ENOENT) {
+        initialize_gpio_for_input(pins->conf_done);
+        initialize_gpio_for_input(pins->nstatus);
+        if (read_pin(pins->conf_done) && read_pin(pins->nstatus)) {
+            dev_info(dev, "using preloaded FPGA gateware\n");
+            return 0;
+        }
+    }
+    if (ret)
+        return dev_err_probe(dev, ret, "cannot load radioberry.rbf\n");
 
-	initialize_gateware(pins);
-	prepare_gateware_loading(pins);
-	int b = 0;
-	for (b = 0; b < size; b++) {
-	   upload_gateware_byte(pins, buf[b]);
-	}
-	activate_gateware(pins);
-	
-	kfree(buf);
+    initialize_gateware(pins);
+    ret = prepare_gateware_loading(pins);
+    if (!ret) {
+        for (size_t i = 0; i < fw->size; i++)
+            upload_gateware_byte(pins, fw->data[i]);
+        ret = activate_gateware(pins);
+    }
+    release_firmware(fw);
+    return ret;
 }
-
-void loading_radioberry_gateware(struct device *dev, const struct rb2_fpga_pins *pins) {
-	printk(KERN_INFO "inside %s function \n", __FUNCTION__);
-	
-	const struct firmware *fw_entry;
-	if (request_firmware(&fw_entry, "radioberry.rbf", dev) != 0 ) {
-		   printk(KERN_ERR "gateware radioberry.rbf: Firmware not available\n");
-		   return;
-	}
-
-	firmware_load(pins, fw_entry->data, fw_entry->size);
-
-	release_firmware(fw_entry);
-}
-
-// end of source

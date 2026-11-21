@@ -4,9 +4,6 @@
 #include "rb2-trx-control.h"
 #include "rb2-rpi5.h"
 
-struct spi_device *spi_ctrl_dev = NULL;
-
-
 int rb2_trx_initialize() {	
 
 	// Radioberry control using SPI Mode Pins
@@ -24,24 +21,14 @@ int rb2_trx_initialize() {
 }
 
 
-int rb2_trx_control(char *txBuf, char *rxBuf, unsigned cnt){
-	
-	struct spi_transfer t = {
-		.tx_buf = txBuf,
-		.rx_buf = rxBuf,
-		.len = cnt,
+int rb2_trx_control(struct spi_device *spi, const u8 *tx_buf, u8 *rx_buf,
+		    unsigned int count)
+{
+	struct spi_transfer transfer = {
+		.tx_buf = tx_buf,
+		.rx_buf = rx_buf,
+		.len = count,
 	};
-	struct spi_message m;
 
-	spi_message_init(&m);
-	spi_message_add_tail(&t, &m);
-	
-	// Send and receive the control message to/from the Radioberry SPI device
-	int ret = spi_sync(spi_ctrl_dev, &m);
-	if (ret) {
-		pr_err("SPI transfer failed\n");
-		return ret;
-	} 
-	
-   return 0;
+	return spi_sync_transfer(spi, &transfer, 1);
 }

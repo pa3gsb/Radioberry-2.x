@@ -12,11 +12,10 @@
 
 #include <linux/spi/spi.h>
 
-extern struct spi_device *spi_ctrl_dev;
-
 int rb2_trx_initialize(void);
 
-int rb2_trx_control(char *txBuf, char *rxBuf, unsigned cnt);
+int rb2_trx_control(struct spi_device *spi, const u8 *tx_buf, u8 *rx_buf,
+		    unsigned int count);
 
 
 #endif
