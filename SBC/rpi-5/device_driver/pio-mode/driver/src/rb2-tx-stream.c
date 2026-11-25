@@ -25,11 +25,11 @@ Transmits TX IQ samples from a KFIFO buffer over the FPGA FIFO.
 #define tx_iq_sample_wrap_target 0
 #define tx_iq_sample_wrap 8
 
-const uint16_t tx_iq_sample_program_instructions[];
-const struct pio_program tx_iq_sample_program;
+static const uint16_t tx_iq_sample_program_instructions[9];
+static const struct pio_program tx_iq_sample_program;
 
-void tx_iq_data_dma_callback(void *param);
-void tx_dma_restart_work(struct work_struct *w);
+static void tx_iq_data_dma_callback(void *param);
+static void tx_dma_restart_work(struct work_struct *w);
 
 
 static int radioberry_init_tx_ctx(struct radioberry_client_ctx *ctx)
@@ -133,7 +133,7 @@ int configure_tx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_tx_pi
     };
     ret = rp1_pio_sm_set_pindirs(ctx->tx.client, &sample_ready_args);
     if (ret < 0) {
-        pr_err("radioberry: Failed to set TX SAMPLE_READY as output\n");
+        pr_err("radioberry: Failed to set TX SAMPLE_READY as input\n");
         goto error_cleanup;
     }
 
@@ -161,7 +161,7 @@ int configure_tx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_tx_pi
     };
     ret = rp1_pio_sm_set_pindirs(ctx->tx.client, &clock_args);
     if (ret < 0) {
-        pr_err("radioberry: Failed to set TX CLOCK as input\n");
+        pr_err("radioberry: Failed to set TX CLOCK as output\n");
         goto error_cleanup;
     }
 	
@@ -205,7 +205,7 @@ int configure_tx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_tx_pi
 	pr_info("radioberry: SM %d configured for TX \n", ctx->tx.sm);
 
 	struct rp1_pio_sm_clear_fifos_args clear_fifos_args = {.sm = ctx->tx.sm};
-	ret = rp1_pio_sm_drain_tx(ctx->tx.client, &clear_fifos_args);
+	ret = rp1_pio_sm_clear_fifos(ctx->tx.client, &clear_fifos_args);
 	if (ret < 0) {
 		pr_err("radioberry: Failed to clear TX fifo SM %d\n", ctx->tx.sm);
 		goto error_cleanup;
@@ -283,13 +283,13 @@ static void tx_dma_kick_now(struct radioberry_stream *tx)
     }
 }
 
-void tx_dma_restart_work(struct work_struct *w)
+static void tx_dma_restart_work(struct work_struct *w)
 {
     struct radioberry_stream *tx = container_of(w, struct radioberry_stream, dma_restart);
     tx_dma_kick_now(tx);
 }
 
-void tx_iq_data_dma_callback(void *param)
+static void tx_iq_data_dma_callback(void *param)
 {
     struct radioberry_stream *tx = param;
 
@@ -321,7 +321,7 @@ void radioberry_cleanup_tx_ctx(struct radioberry_client_ctx *ctx)
     stream->prog_offset = -1;
 }
 
-const uint16_t tx_iq_sample_program_instructions[] = {
+static const uint16_t tx_iq_sample_program_instructions[9] = {
             //     .wrap_target
     0x1ac2, //  0: jmp    pin, 2          side 1 [2]
     0x1200, //  1: jmp    0               side 0 [2]
@@ -335,7 +335,7 @@ const uint16_t tx_iq_sample_program_instructions[] = {
             //     .wrap
 };
 
-const struct pio_program tx_iq_sample_program = {
+static const struct pio_program tx_iq_sample_program = {
     .instructions = tx_iq_sample_program_instructions,
     .length = 9,
     .origin = -1,

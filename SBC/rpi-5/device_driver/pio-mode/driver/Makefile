@@ -1,7 +1,7 @@
 KERNEL_HEADERS ?= /lib/modules/$(shell uname -r)/build
 
 
-ccflags-y += -I$(PWD)/include
+ccflags-y += -I$(src)/include
 
 
 obj-m := radioberry.o 
@@ -10,7 +10,7 @@ radioberry-objs := rb2-rp1-pio.o src/rb2-rpi5.o src/rb2-load-fpga.o src/rb2-trx-
 
 
 all: radioberry dt	
-	 echo Build Device Tree Overlay and kernel module.
+	 @echo Build Device Tree Overlay and kernel module.
 
 
 radioberry:
@@ -23,7 +23,7 @@ clean:
 	@$(MAKE) -C $(KERNEL_HEADERS) M=$(PWD) clean
 
 install: radioberry.ko
-	cp radioberry_ioctl.h /usr/local/include
+	sudo cp include/radioberry_ioctl.h /usr/local/include
 	sudo insmod radioberry.ko
 	sudo chmod 666 /dev/radioberry
 

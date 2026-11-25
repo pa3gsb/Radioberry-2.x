@@ -36,8 +36,9 @@
 				compatible = "radioberry_ctrl_spi";
 				spi-max-frequency = <48000000>;
 				reg = <0x0>; 
-				spi-bits-per-word = <8>;
-				spi-mode = <3>; 
+				/* SPI mode 3. */
+				spi-cpol;
+				spi-cpha;
 				status = "okay";
 			};
 			

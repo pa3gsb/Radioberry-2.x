@@ -37,10 +37,10 @@ Process:
 #define rx_iq_sample_wrap 17
 
 
-const uint16_t rx_iq_sample_program_instructions[];
-const struct pio_program rx_iq_sample_program;
-void dma_restart_work(struct work_struct *w);
-void rx_iq_data_dma_callback(void *param);
+static const uint16_t rx_iq_sample_program_instructions[18];
+static const struct pio_program rx_iq_sample_program;
+static void dma_restart_work(struct work_struct *w);
+static void rx_iq_data_dma_callback(void *param);
 
 static int radioberry_init_ctx(struct radioberry_client_ctx *ctx)
 {
@@ -225,7 +225,7 @@ int configure_rx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_rx_pi
 
 
 	struct rp1_pio_sm_clear_fifos_args clear_fifos_args = {.sm = ctx->rx.sm};
-	ret = rp1_pio_sm_drain_tx(ctx->rx.client, &clear_fifos_args);
+	ret = rp1_pio_sm_clear_fifos(ctx->rx.client, &clear_fifos_args);
 	if (ret < 0) {
 		pr_err("radioberry: Failed to clear RX fifo SM %d\n", ctx->rx.sm);
 		goto error_cleanup;
@@ -251,7 +251,7 @@ error_cleanup:
     return ret;	
 }
 
-void dma_restart_work(struct work_struct *w)
+static void dma_restart_work(struct work_struct *w)
 {
     struct radioberry_stream *rx = container_of(w, struct radioberry_stream, dma_restart);
 
@@ -275,7 +275,7 @@ void dma_restart_work(struct work_struct *w)
 	}
 }
 
-void rx_iq_data_dma_callback(void *param)
+static void rx_iq_data_dma_callback(void *param)
 {
 	struct radioberry_stream *rx = param;
 
@@ -311,7 +311,7 @@ void rx_iq_data_dma_callback(void *param)
 	spin_lock_irqsave(&rx->fifo_lock, flags);
 	{
 	if (kfifo_avail(&rx->dma_fifo) < iq_count) kfifo_reset(&rx->dma_fifo);
-	unsigned copied = kfifo_in(&rx->dma_fifo, iq_buf, iq_count);
+	kfifo_in(&rx->dma_fifo, iq_buf, iq_count);
 	}
 	spin_unlock_irqrestore(&rx->fifo_lock, flags);
 
@@ -343,7 +343,7 @@ void radioberry_cleanup_rx_ctx(struct radioberry_client_ctx *ctx)
     stream->prog_offset = -1;
 }
 
-const uint16_t rx_iq_sample_program_instructions[] = {
+static const uint16_t rx_iq_sample_program_instructions[18] = {
             //     .wrap_target
     0x000f, //  0: jmp    15
     0xbb42, //  1: nop                    side 1 [3]
@@ -366,7 +366,7 @@ const uint16_t rx_iq_sample_program_instructions[] = {
             //     .wrap
 };
 
-const struct pio_program rx_iq_sample_program = {
+static const struct pio_program rx_iq_sample_program = {
     .instructions = rx_iq_sample_program_instructions,
     .length = 18,
     .origin = -1,

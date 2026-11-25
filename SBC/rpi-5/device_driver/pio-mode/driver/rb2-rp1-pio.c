@@ -339,6 +339,7 @@ static const struct file_operations radioberry_fops = {
     .write = radioberry_write,
     .read = radioberry_read,
     .unlocked_ioctl = radioberry_ioctl,
+    .compat_ioctl = compat_ptr_ioctl,
 };
 
 static int rb2_read_board_pins(struct device *dev, struct rb2_board_pins *pins)
