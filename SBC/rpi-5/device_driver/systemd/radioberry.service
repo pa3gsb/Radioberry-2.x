@@ -11,6 +11,10 @@ ExecStart=/etc/init.d/radioberryd start
 ExecStop=/etc/init.d/radioberryd stop
 Restart=always
 RestartSec=10
+# Realtime priority for the firmware; avoids RX sample loss under CPU load.
+# Below the driver kernel threads rb2-rx/rb2-tx (sched_set_fifo = 50).
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=40
 
 [Install]
 WantedBy=multi-user.target
