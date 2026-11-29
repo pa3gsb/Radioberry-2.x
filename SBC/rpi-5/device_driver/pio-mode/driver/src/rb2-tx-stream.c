@@ -10,13 +10,18 @@ Transmits TX IQ samples from a KFIFO buffer over the FPGA FIFO.
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/printk.h>
+#include <linux/kthread.h>
+#include <linux/sched.h>
 
 #include "rb2-rp1-pio.h"
 #include "rb2-tx-stream.h"
 #include "rb2-rpi5.h"
 
 
-#define TX_SAMPLE_SIZE 			16384		
+/* TX runs at 48 kHz with four bytes per sample: 192 bytes are 1 ms. */
+#define TX_SAMPLE_SIZE		1024	/* DMA block, 5.3 ms */
+#define TX_PREFILL_SIZE		5760	/* first block waits for 30 ms of samples */
+#define TX_IDLE_MS		50	/* no write for this long starts a new transmission */
 
 #define TX_PIO_CLKDIV       8
 #define TX_PIO_SIDESET_BITS 2 /* One clock bit and one optional side-set enable bit. */
@@ -29,7 +34,7 @@ static const uint16_t tx_iq_sample_program_instructions[9];
 static const struct pio_program tx_iq_sample_program;
 
 static void tx_iq_data_dma_callback(void *param);
-static void tx_dma_restart_work(struct work_struct *w);
+static int tx_worker_fn(void *arg);
 
 
 static int radioberry_init_tx_ctx(struct radioberry_client_ctx *ctx)
@@ -39,12 +44,17 @@ static int radioberry_init_tx_ctx(struct radioberry_client_ctx *ctx)
     INIT_KFIFO(stream->dma_fifo);
     spin_lock_init(&stream->fifo_lock);
     init_waitqueue_head(&stream->queue);
-    INIT_WORK(&stream->dma_restart, tx_dma_restart_work);
+    init_waitqueue_head(&stream->work_wait);
+    atomic_set(&stream->kick, 0);
+    stream->worker = NULL;
     atomic_set(&stream->dma_running, 0);
     stream->stopping = false;
     stream->sm = -1;
     stream->prog_offset = -1;
     stream->dma_size = TX_SAMPLE_SIZE;
+    stream->primed = false;
+    stream->idle_since = 0;
+    stream->last_write = 0;
 
     stream->xfer_buf = kmalloc(stream->dma_size, GFP_KERNEL);
     return stream->xfer_buf ? 0 : -ENOMEM;
@@ -221,6 +231,15 @@ int configure_tx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_tx_pi
     }
 	pr_info("radioberry: TX SM %d enabled\n", ctx->tx.sm);
 
+    ctx->tx.worker = kthread_run(tx_worker_fn, &ctx->tx, "rb2-tx");
+    if (IS_ERR(ctx->tx.worker)) {
+        ret = PTR_ERR(ctx->tx.worker);
+        ctx->tx.worker = NULL;
+        pr_err("radioberry: Failed to start TX worker: %d\n", ret);
+        goto error_cleanup;
+    }
+    sched_set_fifo(ctx->tx.worker);
+
     return 0;
 
 error_cleanup:
@@ -233,15 +252,30 @@ ssize_t rb2_tx_stream_write(struct radioberry_stream *tx, const uint8_t *data, s
     ssize_t written;
     unsigned long flags;
     bool should_schedule = false;
-	
+    ktime_t now = ktime_get();
+
     spin_lock_irqsave(&tx->fifo_lock, flags);
-		written = kfifo_in(&tx->dma_fifo, data, len);
-		if (!atomic_read(&tx->dma_running) && kfifo_len(&tx->dma_fifo) >= tx->dma_size)	should_schedule = true;
-    
-	spin_unlock_irqrestore(&tx->fifo_lock, flags);
+    /* The firmware writes only while transmitting. A pause starts a new
+     * transmission: drop the stale tail and build the prefill again.
+     */
+    if (tx->last_write && ktime_ms_delta(now, tx->last_write) > TX_IDLE_MS) {
+        kfifo_reset(&tx->dma_fifo);
+        tx->primed = false;
+        tx->idle_since = 0;
+    }
+    tx->last_write = now;
+
+    written = kfifo_in(&tx->dma_fifo, data, len);
+    tx->stat_bytes += written;
+    if (kfifo_len(&tx->dma_fifo) > tx->stat_fifo_max)
+        tx->stat_fifo_max = kfifo_len(&tx->dma_fifo);
+    if (!atomic_read(&tx->dma_running) &&
+        kfifo_len(&tx->dma_fifo) >= (tx->primed ? tx->dma_size : TX_PREFILL_SIZE))
+        should_schedule = true;
+    spin_unlock_irqrestore(&tx->fifo_lock, flags);
 
     if (should_schedule && !READ_ONCE(tx->stopping))
-        schedule_work(&tx->dma_restart);
+        rb2_stream_kick(tx);
 
     return written;
 }
@@ -255,10 +289,18 @@ static void tx_dma_kick_now(struct radioberry_stream *tx)
         return;
 
     spin_lock_irqsave(&tx->fifo_lock, flags);
-    if (kfifo_len(&tx->dma_fifo) < tx->dma_size ||
+    if (kfifo_len(&tx->dma_fifo) < (tx->primed ? tx->dma_size : TX_PREFILL_SIZE) ||
         atomic_xchg(&tx->dma_running, 1)) {
         spin_unlock_irqrestore(&tx->fifo_lock, flags);
         return;
+    }
+    tx->primed = true;
+    if (tx->idle_since) {
+        s64 gap_us = ktime_us_delta(ktime_get(), tx->idle_since);
+
+        if (gap_us > tx->stat_gap_max_us)
+            tx->stat_gap_max_us = min_t(s64, gap_us, U32_MAX);
+        tx->idle_since = 0;
     }
     uint8_t *iq_buf = tx->irq_scratch;
     actual = kfifo_out(&tx->dma_fifo, iq_buf, tx->dma_size);
@@ -283,20 +325,33 @@ static void tx_dma_kick_now(struct radioberry_stream *tx)
     }
 }
 
-static void tx_dma_restart_work(struct work_struct *w)
+/* SCHED_FIFO: submits TX blocks ahead of normal tasks, on any CPU. */
+static int tx_worker_fn(void *arg)
 {
-    struct radioberry_stream *tx = container_of(w, struct radioberry_stream, dma_restart);
-    tx_dma_kick_now(tx);
+    struct radioberry_stream *tx = arg;
+
+    while (!kthread_should_stop()) {
+        rb2_stream_wait_kick(tx);
+        tx_dma_kick_now(tx);
+    }
+    return 0;
 }
 
 static void tx_iq_data_dma_callback(void *param)
 {
     struct radioberry_stream *tx = param;
+    unsigned long flags;
+
+    /* Start timing the DMA idle period until the next block is submitted. */
+    spin_lock_irqsave(&tx->fifo_lock, flags);
+    if (tx->primed)
+        tx->idle_since = ktime_get();
+    spin_unlock_irqrestore(&tx->fifo_lock, flags);
 
     atomic_set(&tx->dma_running, 0);
     /* xfer_data allocates with GFP_KERNEL: submit only from the worker. */
     if (!READ_ONCE(tx->stopping))
-        schedule_work(&tx->dma_restart);
+        rb2_stream_kick(tx);
 }
 
 void radioberry_cleanup_tx_ctx(struct radioberry_client_ctx *ctx)
@@ -304,7 +359,11 @@ void radioberry_cleanup_tx_ctx(struct radioberry_client_ctx *ctx)
     struct radioberry_stream *stream = &ctx->tx;
 
     WRITE_ONCE(stream->stopping, true);
-    cancel_work_sync(&stream->dma_restart);
+    /* No new submits from here; a late callback's kick only wakes the queue. */
+    if (stream->worker) {
+        kthread_stop(stream->worker);
+        stream->worker = NULL;
+    }
     if (stream->client) {
         /* Close disables SMs, synchronizes DMA and releases programs/channels.
          * The caller buffer and callback context must remain alive until then.
@@ -312,8 +371,6 @@ void radioberry_cleanup_tx_ctx(struct radioberry_client_ctx *ctx)
         rp1_pio_close(stream->client);
         stream->client = NULL;
     }
-    /* A callback already in progress at the stop flag may have queued work. */
-    cancel_work_sync(&stream->dma_restart);
     atomic_set(&stream->dma_running, 0);
     kfree(stream->xfer_buf);
     stream->xfer_buf = NULL;

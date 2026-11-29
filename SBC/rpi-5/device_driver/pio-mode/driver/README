@@ -7,6 +7,12 @@ The driver waits for the SPI control and RP1-PIO devices to bind, then
 initializes the board and creates /dev/radioberry. If either device is
 unbound, the driver stops the streams and removes /dev/radioberry.
 
+If SPI is turned off and on again while the Pi runs, for example in the
+Control Centre, the driver does not start by itself. Bind it again, or
+reboot.
+
+    echo radioberry | sudo tee /sys/bus/platform/drivers/radioberry/bind
+
 The Pi 5 uses the RP1 controller for GPIO and other I/O. RP1 connects to
 the main processor over PCIe. Its programmable I/O (PIO) state machines
 work with DMA to stream IQ samples efficiently.
@@ -29,4 +35,70 @@ the headers for the running kernel.
 Build and apply the overlay, then load the kernel module.
 
     dtc -@ -I dts -O dtb -o radioberry.dtbo radioberry.dts && sudo dtoverlay -d "$PWD" radioberry && sudo modprobe rp1_pio && sudo insmod ./radioberry.ko
+
+Stream statistics
+
+The driver counts what passes through the RX and TX streams. Read the
+counters with cat. Write anything to a file to reset its counters, for
+example before a measurement.
+
+    cat /sys/bus/platform/devices/radioberry/rx_stats
+    cat /sys/bus/platform/devices/radioberry/tx_stats
+    echo 0 | sudo tee /sys/bus/platform/devices/radioberry/rx_stats
+
+RX statistics
+
+Example after 60 seconds at 48 kHz with one receiver:
+
+    rx_bytes: 23040000
+    rx_bytes_dropped: 0
+    rx_fifo_resets: 0
+
+- rx_bytes: bytes the DMA delivered to the driver FIFO. Each sample time
+  has an I and a Q word of four bytes per receiver, so the expected
+  value is 8 x receivers x sample rate x seconds. For example, 60 seconds
+  at 48 kHz with one receiver gives 23040000. A lower value means that
+  samples were lost before they reached the driver.
+- rx_bytes_dropped: bytes discarded because the firmware did not read
+  the driver FIFO in time. This must be 0. A higher value means that
+  IQ samples are missing in the stream to the PC.
+- rx_fifo_resets: how often the driver FIFO overflowed and was emptied.
+  This must be 0.
+
+Samples are lost when the firmware does not get enough CPU time. Run the
+firmware with realtime priority (CPUSchedulingPolicy=fifo in
+radioberry.service). Without it, a CPU load such as stress-ng --cpu 4
+caused about 1.5% loss. With it, nothing was lost.
+
+The driver moves RX samples in DMA blocks of about 4 ms at every sample
+rate, with two blocks in flight. The kernel threads rb2-rx and rb2-tx
+submit the DMA blocks with realtime priority (SCHED_FIFO), so a busy CPU
+does not delay them. A steady RX flow matters for TX as well,
+because the PC paces its TX packets on the RX packets it receives.
+
+TX statistics
+
+Example after a transmission of about 4.8 seconds:
+
+    tx_bytes: 926352
+    tx_fifo_max: 7560 (39 ms)
+    tx_gap_max: 15.6 ms
+
+TX always runs at 48 kHz with four bytes per sample, whatever the RX
+sample rate. That is 192 bytes per ms.
+
+- tx_bytes: bytes the firmware wrote for transmission. Divide by 192000
+  to get the transmit time in seconds.
+- tx_fifo_max: the highest fill of the driver TX FIFO, in bytes and ms.
+  The peak is at the start of a transmission. The driver collects 30 ms
+  (5760 bytes) before it sends the first block, so a value of about
+  30 to 40 ms is normal. A much higher value means that the TX delay
+  is growing.
+- tx_gap_max: the longest time the TX DMA waited for new data during a
+  transmission. This is not a gap in the transmitted signal. The FPGA
+  TX FIFO keeps playing while the DMA waits, and it holds about the
+  30 ms prefill. The signal only breaks when tx_gap_max comes close to
+  30 ms. The value shows how steadily the PC delivers TX samples.
+
+A pause of more than 50 ms in the TX writes starts a new transmission.
 

@@ -268,6 +268,9 @@ static int radioberry_open(struct inode *inode, struct file *file)
     spin_unlock_irqrestore(&rb->streams.rx.fifo_lock, flags);
     spin_lock_irqsave(&rb->streams.tx.fifo_lock, flags);
     kfifo_reset(&rb->streams.tx.dma_fifo);
+    rb->streams.tx.primed = false;
+    rb->streams.tx.idle_since = 0;
+    rb->streams.tx.last_write = 0;
     spin_unlock_irqrestore(&rb->streams.tx.fifo_lock, flags);
 
     file->private_data = rb;
@@ -312,8 +315,10 @@ static long radioberry_ioctl(struct file *file, unsigned int cmd, unsigned long 
 
     ret = rb2_trx_control(rb->spi, tx, rx, RB2_COMMAND_BYTES);
     if (!ret) {
+        /* C0 address 0: C1[1:0] is the sample rate, C4[5:3] the receiver count. */
         if ((tx[1] & 0xfe) == 0)
-            WRITE_ONCE(rb->streams.rx.nrx, ((tx[5] & 0x38) >> 3) + 1);
+            rb2_rx_stream_set_format(&rb->streams.rx, tx[2] & 0x03,
+                                     ((tx[5] & 0x38) >> 3) + 1);
         reply.rb_command = rx[0];
         reply.major = rx[4];
         reply.minor = rx[5];
@@ -588,10 +593,90 @@ static const struct of_device_id of_radioberry_match[] = {
 };
 MODULE_DEVICE_TABLE(of, of_radioberry_match);
 
+/* RX overflow statistics: read with cat, reset with any write. */
+static ssize_t rx_stats_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct rb2_device *rb = dev_get_drvdata(dev);
+    struct radioberry_stream *rx = &rb->streams.rx;
+    u64 bytes, dropped, resets;
+    unsigned long flags;
+
+    spin_lock_irqsave(&rx->fifo_lock, flags);
+    bytes = rx->stat_bytes;
+    dropped = rx->stat_dropped;
+    resets = rx->stat_resets;
+    spin_unlock_irqrestore(&rx->fifo_lock, flags);
+
+    return sysfs_emit(buf, "rx_bytes: %llu\nrx_bytes_dropped: %llu\nrx_fifo_resets: %llu\n",
+                      bytes, dropped, resets);
+}
+
+static ssize_t rx_stats_store(struct device *dev, struct device_attribute *attr,
+                              const char *buf, size_t count)
+{
+    struct rb2_device *rb = dev_get_drvdata(dev);
+    struct radioberry_stream *rx = &rb->streams.rx;
+    unsigned long flags;
+
+    spin_lock_irqsave(&rx->fifo_lock, flags);
+    rx->stat_bytes = 0;
+    rx->stat_dropped = 0;
+    rx->stat_resets = 0;
+    spin_unlock_irqrestore(&rx->fifo_lock, flags);
+    return count;
+}
+static DEVICE_ATTR_RW(rx_stats);
+
+/* TX statistics: read with cat, reset with any write. TX runs at 48 kHz with
+ * four bytes per sample, so 192 bytes in the FIFO are 1 ms of delay.
+ */
+static ssize_t tx_stats_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct rb2_device *rb = dev_get_drvdata(dev);
+    struct radioberry_stream *tx = &rb->streams.tx;
+    u64 bytes;
+    u32 fifo_max, gap_us;
+    unsigned long flags;
+
+    spin_lock_irqsave(&tx->fifo_lock, flags);
+    bytes = tx->stat_bytes;
+    fifo_max = tx->stat_fifo_max;
+    gap_us = tx->stat_gap_max_us;
+    spin_unlock_irqrestore(&tx->fifo_lock, flags);
+
+    return sysfs_emit(buf, "tx_bytes: %llu\ntx_fifo_max: %u (%u ms)\ntx_gap_max: %u.%u ms\n",
+                      bytes, fifo_max, fifo_max / 192, gap_us / 1000, (gap_us % 1000) / 100);
+}
+
+static ssize_t tx_stats_store(struct device *dev, struct device_attribute *attr,
+                              const char *buf, size_t count)
+{
+    struct rb2_device *rb = dev_get_drvdata(dev);
+    struct radioberry_stream *tx = &rb->streams.tx;
+    unsigned long flags;
+
+    spin_lock_irqsave(&tx->fifo_lock, flags);
+    tx->stat_bytes = 0;
+    tx->stat_fifo_max = 0;
+    tx->stat_gap_max_us = 0;
+    spin_unlock_irqrestore(&tx->fifo_lock, flags);
+    return count;
+}
+static DEVICE_ATTR_RW(tx_stats);
+
+/* Created after probe succeeds and removed before radioberry_remove(). */
+static struct attribute *rb2_attrs[] = {
+    &dev_attr_rx_stats.attr,
+    &dev_attr_tx_stats.attr,
+    NULL,
+};
+ATTRIBUTE_GROUPS(rb2);
+
 static struct platform_driver radioberry_driver = {
     .driver = {
         .name = DEVICE_NAME,
         .of_match_table = of_radioberry_match,
+        .dev_groups = rb2_groups,
     },
     .probe = radioberry_probe,
     .remove = radioberry_remove,

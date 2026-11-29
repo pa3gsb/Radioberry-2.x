@@ -24,6 +24,8 @@ Process:
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/printk.h>
+#include <linux/kthread.h>
+#include <linux/sched.h>
 
 #include "rb2-rp1-pio.h"
 #include "rb2-rx-stream.h"
@@ -33,14 +35,40 @@ Process:
 #define RX_PIO_PUSH_BITS    28 /* Four metadata bits and 24 IQ data bits. */
 #define RX_PIO_SIDESET_BITS 2  /* One clock bit and one optional side-set enable bit. */
 
+/* Each DMA block holds about 4 ms of samples at every sample rate, so the
+ * firmware and the PC (which paces TX on RX) get an even flow. Per sample
+ * time there are two words (I and Q) of four bytes for each receiver.
+ */
+#define RX_BLOCK_SAMPLES_48K	192	/* 4 ms at 48 kHz */
+
 #define rx_iq_sample_wrap_target 0
 #define rx_iq_sample_wrap 17
 
 
 static const uint16_t rx_iq_sample_program_instructions[18];
 static const struct pio_program rx_iq_sample_program;
-static void dma_restart_work(struct work_struct *w);
+static int rx_worker_fn(void *arg);
 static void rx_iq_data_dma_callback(void *param);
+
+static size_t rx_block_bytes(unsigned int speed, unsigned int nrx)
+{
+    size_t frame = 8 * nrx;		/* one sample time for all receivers */
+    size_t bytes = (size_t)RX_BLOCK_SAMPLES_48K * frame << speed;
+
+    if (bytes > SAMPLE_SIZE)
+        bytes = (SAMPLE_SIZE / frame) * frame;
+    return bytes;
+}
+
+/* Called when the PC sets the sample rate or the receiver count. The next
+ * submitted block uses the new length; blocks in flight keep their own.
+ */
+void rb2_rx_stream_set_format(struct radioberry_stream *rx, unsigned int speed, unsigned int nrx)
+{
+    WRITE_ONCE(rx->speed, speed & 0x03);
+    WRITE_ONCE(rx->nrx, nrx);
+    WRITE_ONCE(rx->dma_size, rx_block_bytes(speed & 0x03, nrx));
+}
 
 static int radioberry_init_ctx(struct radioberry_client_ctx *ctx)
 {
@@ -49,18 +77,31 @@ static int radioberry_init_ctx(struct radioberry_client_ctx *ctx)
     INIT_KFIFO(stream->dma_fifo);
     spin_lock_init(&stream->fifo_lock);
     init_waitqueue_head(&stream->queue);
-    INIT_WORK(&stream->dma_restart, dma_restart_work);
-    atomic_set(&stream->dma_running, 0);
+    init_waitqueue_head(&stream->work_wait);
+    atomic_set(&stream->kick, 0);
+    stream->worker = NULL;
+    atomic_set(&stream->inflight, 0);
+    stream->next_slot = 0;
     stream->stopping = false;
     stream->sm = -1;
     stream->prog_offset = -1;
-    stream->dma_size = SAMPLE_SIZE;
-    stream->nrx = 1;
     stream->meta_synced = false;
     stream->meta_expected = 0;
+    rb2_rx_stream_set_format(stream, 0, 1);
 
-    stream->xfer_buf = kmalloc(stream->dma_size, GFP_KERNEL);
-    return stream->xfer_buf ? 0 : -ENOMEM;
+    for (int i = 0; i < RX_DMA_SLOTS; i++) {
+        stream->slots[i].stream = stream;
+        stream->slots[i].len = 0;
+        stream->slots[i].buf = kmalloc(SAMPLE_SIZE, GFP_KERNEL);
+        if (!stream->slots[i].buf) {
+            while (i--) {
+                kfree(stream->slots[i].buf);
+                stream->slots[i].buf = NULL;
+            }
+            return -ENOMEM;
+        }
+    }
+    return 0;
 }
 
 int configure_rx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_rx_pins *pins)
@@ -104,7 +145,7 @@ int configure_rx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_rx_pi
 	}
 	pr_info("radioberry: SM %d disabled for RX\n", ctx->rx.sm);
 	
-	ret = rp1_pio_sm_config_xfer(ctx->rx.client, ctx->rx.sm, PIO_DIR_FROM_SM, SAMPLE_SIZE, 2);
+	ret = rp1_pio_sm_config_xfer(ctx->rx.client, ctx->rx.sm, PIO_DIR_FROM_SM, SAMPLE_SIZE, RX_DMA_SLOTS);
 	if (ret < 0) {
 		pr_err("radioberry: Failed to configure DMA %d\n", ret);
 		goto error_cleanup;
@@ -241,8 +282,15 @@ int configure_rx_iq_sm(struct radioberry_client_ctx *ctx, const struct rb2_rx_pi
 	}
 	pr_info("radioberry: RX SM %d enabled\n", ctx->rx.sm);
 		
-	// Start RX DMA transfer
-    schedule_work(&ctx->rx.dma_restart); 
+	/* The worker submits the first transfers as soon as it runs. */
+	ctx->rx.worker = kthread_run(rx_worker_fn, &ctx->rx, "rb2-rx");
+	if (IS_ERR(ctx->rx.worker)) {
+		ret = PTR_ERR(ctx->rx.worker);
+		ctx->rx.worker = NULL;
+		pr_err("radioberry: Failed to start RX worker: %d\n", ret);
+		goto error_cleanup;
+	}
+	sched_set_fifo(ctx->rx.worker);
 
 	return 0;
 
@@ -251,42 +299,62 @@ error_cleanup:
     return ret;	
 }
 
-static void dma_restart_work(struct work_struct *w)
+static void rx_submit(struct radioberry_stream *rx)
 {
-    struct radioberry_stream *rx = container_of(w, struct radioberry_stream, dma_restart);
+	/* Keep RX_DMA_SLOTS blocks queued, so the next block is already running
+	 * when one completes and the PIO FIFO never waits for this worker.
+	 * Only the worker thread calls this: next_slot is safe.
+	 */
+	while (!READ_ONCE(rx->stopping) && atomic_read(&rx->inflight) < RX_DMA_SLOTS) {
+		struct rb2_dma_slot *slot = &rx->slots[rx->next_slot];
+		int ret;
 
-	if (READ_ONCE(rx->stopping) || atomic_xchg(&rx->dma_running, 1)) {
-        return;
-    }
-
-    int ret = rp1_pio_sm_xfer_data(
-        rx->client,
-        rx->sm,
-        PIO_DIR_FROM_SM,
-        rx->dma_size,
-        rx->xfer_buf,
-        0,
-        rx_iq_data_dma_callback,
-        rx
-    );
-    if (ret < 0){
-		atomic_set(&rx->dma_running, 0);
-        pr_err("radioberry: DMA-restart failed: %d\n", ret);
+		slot->len = READ_ONCE(rx->dma_size);
+		atomic_inc(&rx->inflight);
+		ret = rp1_pio_sm_xfer_data(rx->client, rx->sm, PIO_DIR_FROM_SM,
+					   slot->len, slot->buf, 0,
+					   rx_iq_data_dma_callback, slot);
+		if (ret < 0) {
+			atomic_dec(&rx->inflight);
+			/* -EBUSY: all bounce buffers busy; the next callback retries. */
+			if (ret != -EBUSY)
+				pr_err_ratelimited("radioberry: RX DMA submit failed: %d\n", ret);
+			break;
+		}
+		rx->next_slot = (rx->next_slot + 1) % RX_DMA_SLOTS;
 	}
+}
+
+/* SCHED_FIFO: refills RX ahead of normal tasks, on any CPU. */
+static int rx_worker_fn(void *arg)
+{
+	struct radioberry_stream *rx = arg;
+
+	while (!kthread_should_stop()) {
+		rx_submit(rx);
+		rb2_stream_wait_kick(rx);
+	}
+	return 0;
 }
 
 static void rx_iq_data_dma_callback(void *param)
 {
-	struct radioberry_stream *rx = param;
+	struct rb2_dma_slot *slot = param;
+	struct radioberry_stream *rx = slot->stream;
 
-	if (READ_ONCE(rx->stopping))
+	if (READ_ONCE(rx->stopping)) {
+		atomic_dec(&rx->inflight);
         return;
+	}
+	/* Callbacks of one DMA channel run one after another, in submit order:
+	 * irq_scratch and the meta state are not shared between them.
+	 */
 	uint8_t *iq_buf = rx->irq_scratch;
 	size_t iq_count = 0;
 
-    const u32 *iq_words = rx->xfer_buf;
-	
-	for (size_t i = 0; i < (rx->dma_size / sizeof(uint32_t)); i++) {
+    const u32 *iq_words = slot->buf;
+
+	for (size_t i = 0; i < (slot->len / sizeof(uint32_t)); i++) {
 		
 		uint8_t meta = (iq_words[i] >> 24) & 0x0F;
 
@@ -310,15 +378,19 @@ static void rx_iq_data_dma_callback(void *param)
 	unsigned long flags;
 	spin_lock_irqsave(&rx->fifo_lock, flags);
 	{
-	if (kfifo_avail(&rx->dma_fifo) < iq_count) kfifo_reset(&rx->dma_fifo);
-	kfifo_in(&rx->dma_fifo, iq_buf, iq_count);
+	if (kfifo_avail(&rx->dma_fifo) < iq_count) {
+		rx->stat_resets++;
+		rx->stat_dropped += kfifo_len(&rx->dma_fifo);
+		kfifo_reset(&rx->dma_fifo);
+	}
+	rx->stat_bytes += kfifo_in(&rx->dma_fifo, iq_buf, iq_count);
 	}
 	spin_unlock_irqrestore(&rx->fifo_lock, flags);
 
     wake_up_interruptible(&rx->queue);
-	atomic_set(&rx->dma_running, 0);
+	atomic_dec(&rx->inflight);
 	if (!READ_ONCE(rx->stopping))
-        schedule_work(&rx->dma_restart);
+		rb2_stream_kick(rx);
 }
 
 void radioberry_cleanup_rx_ctx(struct radioberry_client_ctx *ctx)
@@ -326,7 +398,11 @@ void radioberry_cleanup_rx_ctx(struct radioberry_client_ctx *ctx)
     struct radioberry_stream *stream = &ctx->rx;
 
     WRITE_ONCE(stream->stopping, true);
-    cancel_work_sync(&stream->dma_restart);
+    /* No new submits from here; a late callback's kick only wakes the queue. */
+    if (stream->worker) {
+        kthread_stop(stream->worker);
+        stream->worker = NULL;
+    }
     if (stream->client) {
         /* Close disables SMs, synchronizes DMA and releases programs/channels.
          * The caller buffer and callback context must remain alive until then.
@@ -334,11 +410,12 @@ void radioberry_cleanup_rx_ctx(struct radioberry_client_ctx *ctx)
         rp1_pio_close(stream->client);
         stream->client = NULL;
     }
-    /* A callback already in progress at the stop flag may have queued work. */
-    cancel_work_sync(&stream->dma_restart);
-    atomic_set(&stream->dma_running, 0);
-    kfree(stream->xfer_buf);
-    stream->xfer_buf = NULL;
+    atomic_set(&stream->inflight, 0);
+    stream->next_slot = 0;
+    for (int i = 0; i < RX_DMA_SLOTS; i++) {
+        kfree(stream->slots[i].buf);
+        stream->slots[i].buf = NULL;
+    }
     stream->sm = -1;
     stream->prog_offset = -1;
 }
