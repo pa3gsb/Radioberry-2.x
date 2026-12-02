@@ -8,6 +8,9 @@ struct drvstate {
 	int service_was_active;
 	int module_was_loaded;
 	int stopped;
+	int spi_unbound;        /* SPI0-controller losgekoppeld om BCM7-11 vrij te maken */
+	char spi_dev[64];       /* platform-device van SPI0, bv. 1f00050000.spi */
+	char spi_drv[64];       /* zijn driver, bv. dw_spi_mmio */
 };
 
 void sysinfo_collect(struct report *rep);
