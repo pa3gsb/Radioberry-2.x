@@ -26,7 +26,7 @@
 #include <netinet/tcp.h>
 
 
-#define FIRMWAREVERSION "5.0.7"
+#define FIRMWAREVERSION "5.1.0"
 
 #define MIN(X, Y) (((X) < (Y)) ? (X) : (Y))
 

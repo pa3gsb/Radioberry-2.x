@@ -10,6 +10,8 @@ output_files/
 output_files_cl_016/
 output_files_cl_025/
 
+.vscode/
+
 # Eclipse files
 .cproject
 .project

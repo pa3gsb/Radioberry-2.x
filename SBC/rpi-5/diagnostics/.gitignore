@@ -1,0 +1,10 @@
+# Quartus
+gateware/variants/*/build/
+gateware/variants/*/db/
+gateware/variants/*/incremental_db/
+gateware/variants/*/*.qws
+
+# rbtest
+rbtest/rbtest
+rbtest/src/*.o
+*.json
